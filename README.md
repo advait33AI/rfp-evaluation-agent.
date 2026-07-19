@@ -1,175 +1,337 @@
 # RFP Evaluation Agent
 
-An agent that scores vendor proposals against a weighted rubric and cannot claim
-anything it cannot cite. Every score is backed by a quotation that is then
-located in the source PDF by a mechanical check. Quotations that cannot be found
-are rejected and the criterion is scored again.
+Scores vendor proposals against a weighted rubric and backs every score with a
+quotation that is verified against the source document. Quotations that cannot
+be located are rejected, and the criterion is scored again.
 
-Works on any procurement type: six rubric templates are included, all editable,
-or you can build your own.
+Works with any procurement type. Six rubric templates are included, all editable,
+or you can define your own.
+
+<!-- Add a screenshot here once you have run the app:
+![Citation verification](docs/verify.png)
+-->
+
+---
 
 ## The problem
 
-Evaluating a dozen proposals against a dozen criteria is slow, and it drifts.
-Evaluators anchor on the first strong submission, fatigue by proposal eight, and
-score the same standard differently on Monday and Friday. Months later, when a
-losing bidder asks why they scored 2 on data migration, nobody can reconstruct
-the reasoning.
+Comparing a dozen proposals against a dozen criteria is slow and inconsistent.
+Three failure modes recur in manual evaluation:
 
-## What makes it agentic
+**Anchoring.** The first strong submission sets an unconscious benchmark, and
+later proposals are judged against it rather than against the rubric.
 
-Scoring one criterion is a loop, not a single call:
+**Drift.** The same standard is applied differently on proposal two and proposal
+eleven, and differently again on a Friday afternoon.
 
-1. Search the proposal for evidence, seeded by the rubric's hints.
-2. If the results look thin, ask the model for better search terms and search
-   again. This matters because "the vendor did not address this" and "I searched
-   badly" produce identical empty results, and telling them apart is the hard
-   part of proposal review for humans too.
-3. Score, with citations, or report the criterion as unaddressed.
-4. Verify every citation mechanically against the source document.
-5. If citations were fabricated, feed the objections back, name the invented
-   quotes, and score again.
+**Unrecoverable reasoning.** Months later, when a losing bidder asks why they
+scored 2 on data migration, the answer usually exists only in a scoresheet cell
+and someone's memory.
 
-Steps 1, 3 and 5 use the model. Step 4 does not, and that is the point.
+Automating this with a language model introduces a fourth problem. A model asked
+to justify a score will sometimes produce a quotation that is fluent, on topic,
+and absent from the document. In procurement, an award defended by a citation
+that does not exist is worse than no automation at all.
 
-## Why verification is not another model call
+## The approach
 
-A model asked to justify a score will sometimes produce a quote that is
-plausible, on topic, and entirely invented. Asking a second model whether the
-quote is real just moves the problem. So the check is mechanical: locate the
-text in the document, or reject the score.
+The system is built around one constraint: **a score above zero requires a
+quotation that can be located in the source document.**
 
-Matching is fuzzy rather than exact, because PDF extraction mangles hyphenation
-and line breaks and models legitimately normalise whitespace. The threshold is
-calibrated rather than guessed.
+That constraint is enforced mechanically rather than by prompting. After the
+model produces a score and its supporting quotations, each quotation is matched
+against the parsed PDF. If it cannot be found, the score is rejected, the model
+is told which quotation failed, and it scores again.
 
-## Measured results
+This single rule addresses both audiences the system serves. For engineering, it
+is hallucination control with a checkable ground truth. For procurement, it
+produces an audit trail, which is what makes a contested award defensible.
 
-Run `python core/evaluate.py` to reproduce all of this. No API key needed.
+### Why verification is not delegated to a second model
 
-**Retrieval.** For every criterion a proposal substantively addresses, does the
-first search find it?
+A natural alternative is to ask a second model to check the first one's work.
+That approach inherits the original problem: the checker can also be wrong, and
+its errors correlate with the first model's errors, since both are drawn from
+similar training distributions.
+
+Matching text against a document has a definite answer. The text is present or
+it is not. Locating it requires no judgment, so it is implemented as a
+deterministic function with no model involved.
+
+Matching is fuzzy rather than exact, because PDF text extraction introduces
+hyphenation and line-break artefacts, and models legitimately normalise
+whitespace when quoting. The similarity threshold is calibrated against measured
+data rather than chosen by intuition.
+
+## How it works
+
+Scoring a single criterion runs as a loop rather than a single call:
+
+```
+  1  SEARCH        Retrieve passages using the rubric's evidence hints
+                   |
+  2  RE-QUERY      If little was retrieved, ask the model for better search
+     (conditional) terms and search again
+                   |
+  3  SCORE         Model assigns 0-5 with supporting quotations, or reports
+                   the criterion as unaddressed
+                   |
+  4  VERIFY        Locate each quotation in the source PDF (deterministic)
+                   |
+  5  RE-SCORE      If quotations were not found, name them and score again
+     (conditional)
+```
+
+Steps 1, 2, 3 and 5 involve the model. Step 4 does not.
+
+**Why step 2 exists.** An empty search result is ambiguous. It can mean the
+vendor did not address the criterion, or that the search terms were wrong.
+Treating the two as identical produces false gap reports, which penalise a
+vendor for content they actually submitted. When retrieval returns little, the
+system asks the model to propose alternative vocabulary and searches again
+before concluding anything.
+
+**Why step 5 exists.** Prompting a model not to fabricate reduces fabrication
+but does not eliminate it. Detection plus correction is more reliable than
+instruction alone. When verification fails, the failed quotations are named
+explicitly in the retry, which gives the model concrete feedback rather than a
+general warning.
+
+**Termination.** Re-scoring is capped. A model that cannot produce verifiable
+evidence after two attempts has its score reduced to zero and its unverified
+citations discarded, rather than being retried indefinitely.
+
+## Architecture
+
+The core scoring logic has no knowledge of any model provider. `score_criterion`
+receives an `ask(system, user) -> str` callable, which is constructed in
+`core/llm.py`. That is the only module aware of the Groq API.
+
+This separation has two practical consequences. Switching providers requires
+changing one file. And the scoring loop can be tested against stub models that
+reproduce specific failure modes on demand, which is otherwise impossible: a
+real model fabricates unpredictably, so tests built on one cannot be relied upon.
+
+```
+core/
+  rubric.py       Criterion and score data model, anchored 0-5 scale
+  rubrics.py      Six procurement templates, editing and validation
+  documents.py    PDF parsing with page anchors, stemmed keyword search
+  verify.py       Deterministic citation verification (no model)
+  scoring.py      The scoring loop, provider-agnostic
+  llm.py          Groq adapter, the only provider-aware module
+  report.py       Excel scoring matrix and Word evaluation memo
+  evaluate.py     Evaluation harness
+  generate.py     Synthetic software proposals plus ground truth
+  generate_me.py  Synthetic research proposals plus ground truth
+app.py            Streamlit interface
+tests/            56 tests
+```
+
+### The rubric
+
+Ten or so weighted criteria, each with a question the evaluator is answering and
+hints that seed the first search. Scores run 0 to 5 against anchored
+descriptions, since numeric levels without written anchors are where inter-rater
+consistency breaks down.
+
+Weights are validated and reported rather than silently normalised. A rubric
+whose weights do not sum to 1.0 produces scores that cannot be compared with one
+that does, and hiding that would make two evaluation runs look comparable when
+they are not.
+
+### Scoring the vague proposal
+
+A recurring pattern in real tenders is the submission that reads impressively
+and commits to nothing: confident language, sector vocabulary, no specifics. The
+scoring prompt addresses this directly, instructing that assertions without
+concrete detail score 1 rather than higher, regardless of fluency. This case is
+represented in the test data and measured explicitly.
+
+## Evaluation
+
+Two modes, because the deterministic and model-dependent parts need different
+things.
+
+**Offline** requires no API key and measures retrieval and verification:
+
+```bash
+python core/evaluate.py
+```
+
+**End to end** requires a key and measures the agent against ground truth,
+including an ablation that runs the same proposals with the verification loop
+disabled and then enabled:
+
+```bash
+python core/evaluate.py --key YOUR_GROQ_KEY
+```
+
+### Measured results
+
+Retrieval, for every criterion a proposal substantively addresses:
 
 | Dataset | Recall |
 |---|---|
 | Software, 4 vendors | 26/26 (100%) |
 | Research, 3 vendors | 13/13 (100%) |
 
-**Verification.** Can the checker tell genuine quotes from invented ones?
+Verification, across 245 test quotations:
 
-| Quote type | n | Mean score | Result |
+| Quotation type | n | Mean score | Outcome |
 |---|---|---|---|
 | Genuine text from the document | 105 | 99.6 | 0 falsely rejected |
-| Real text, wrong vendor's document | 105 | 50.1 | correctly rejected |
+| Real text, different vendor's document | 105 | 50.1 | correctly rejected |
 | Plausible but invented | 35 | 49.5 | 0 accepted, highest 55.9 |
 
-Threshold is 88, and the margin between the worst genuine quote and the best
-fabricated one is 33 points. The threshold is not doing delicate work.
+The threshold is 88. The gap between the lowest-scoring genuine quotation and
+the highest-scoring fabrication is 33 points, so the threshold sits in a wide
+margin rather than at a sensitive boundary.
 
-**End to end** (needs a key): `python core/evaluate.py --key YOUR_KEY` runs an
-ablation, scoring every proposal with the verification loop disabled and then
-enabled, and reports gap detection precision and recall against ground truth
-plus the change in fabricated citation rate.
+### Test data and why it is synthetic
 
-## Three bugs the evaluation found
+Real proposals are commercially confidential. The bundled documents are
+generated, which also makes measurement possible: because their content is
+constructed, ground truth is known exactly rather than inferred, and the agent's
+output can be marked correct or incorrect.
 
-Measurement is only worth building if it changes something. It changed three
-things here.
+Ground truth classifies each criterion in each proposal as one of three states:
 
-**Quotes spanning a page break were rejected.** Pages were checked in isolation,
-so a genuine quote starting at the foot of one page and finishing on the next
-matched neither. Five in sixty honest citations were being thrown out.
-Consecutive pages are now checked as pairs. False rejections went to zero.
+- **substantive** — answered with specifics
+- **vague** — a section exists but commits to nothing checkable
+- **absent** — the proposal is silent
 
-**Retrieval had no stemming.** A rubric hint of "price" did not match a proposal
-saying "pricing", because plain substring matching fails on it. The same problem
-hit "migration" against "migrate" and "delivery" against "deliver". Light
-stemming took software retrieval from 97% to 100%.
+Both vague and absent are treated as gaps the agent should flag. Distinguishing
+them from substantive answers is the primary function of the system, so an
+evaluation that counted a vague section as addressed would measure the opposite
+of the intended behaviour.
 
-**The ground truth was measuring the wrong thing.** It recorded only "addressed"
-or "absent", where addressed meant a section existed. So a proposal full of
-"world-class" and "best-in-class" counted as having addressed everything, which
-made the evaluation reward exactly the vendor this system is built to catch.
-Ground truth now separates substantive, vague, and absent, and the agent is
-expected to flag both vague and absent. Fixing this also revealed that one
-rubric hint was the single letter "R", which under substring matching matched
-any text containing that letter and was silently inflating the retrieval score.
+Two datasets are included, to confirm the engine is not tuned to one sector:
 
-## Behaviour under a misbehaving model
+| Dataset | Vendors | Criteria | Vague sections | Absent sections |
+|---|---|---|---|---|
+| Software platform | 4 | 10 | 7 | 7 |
+| Research and evaluation | 3 | 8 | 6 | 5 |
 
-Tested with stub models, because a real model fabricates unpredictably and no
-reliable test can be built on that:
+### Behaviour under adverse conditions
 
-- A model that fabricates once is caught, told which quote failed, and scores
-  again on real evidence.
-- A model that fabricates persistently is scored 0, not the 5 it confidently
-  asked for, and its citations are discarded.
-- A criterion genuinely absent from a proposal is scored 0 without inventing a
-  reason.
-- A provider outage produces a scored 0 with an explanation, not a crash.
+Tested against stub models that reproduce specific failure modes:
 
-## Why synthetic proposals
-
-Real vendor proposals are confidential. The bundled documents are generated,
-which is not a limitation dressed up as a feature: because they are constructed,
-we know exactly what each does and does not contain, so the agent's answers can
-be marked right or wrong.
-
-Two sets are included, to show the engine is not tuned to one sector:
-
-- **Software platform**, 4 vendors, 7 planted gaps
-- **Research and evaluation**, 3 vendors, 5 planted gaps
-
-Each set contains a deliberately vague submission, full of "world-class" and
-"best-in-class" with no specifics. That is the proposal type that most often
-fools human evaluators, and it is the real test of whether the agent scores
-substance or tone.
+| Condition | Behaviour |
+|---|---|
+| Model fabricates a citation once | Detected, named in the retry, re-scored on verified evidence |
+| Model fabricates persistently | Score reduced to 0, unverified citations discarded |
+| Criterion genuinely absent | Scored 0 without inventing a rationale |
+| Provider unavailable | Scored 0 with the error reported, no crash |
+| Malformed JSON from the model | Recovered by extraction, or scored 0 with an explanation |
 
 ## Rubric templates
 
-Software and digital platforms, construction and civil works, consulting and
-advisory services, research and evaluation, supply of goods, training and
-capacity building. Weights are checked and reported rather than silently
-normalised, because a rubric that does not sum to 1.0 produces scores that
-cannot be compared with one that does.
+| Template | Criteria | Weighted toward |
+|---|---|---|
+| Software / digital platform | 10 | Migration, track record, support |
+| Construction / civil works | 9 | Method statement, programme realism, safety record |
+| Consulting / advisory services | 8 | Team leader credentials, methodology |
+| Research / evaluation (M&E) | 8 | Design rigour, sampling, ethics |
+| Supply of goods / equipment | 7 | Specification compliance, price, lead times |
+| Training / capacity building | 7 | Curriculum design, trainer credentials, outcomes |
 
-## Running it
+Weightings reflect how these procurements are typically decided rather than how
+they are typically presented. In software the deciding factors are usually data
+migration and post-launch support rather than the technology stack. In advisory
+work the named team dominates, because the team is the deliverable.
+
+## Installation
 
 ```bash
 pip install -r requirements.txt
-python core/generate.py          # writes the software proposals
-python core/generate_me.py       # writes the research proposals
-python -m pytest tests/ -v       # 56 tests
-python core/evaluate.py          # measured results, no key needed
+
+python core/generate.py       # generate the software proposals
+python core/generate_me.py    # generate the research proposals
+
+python -m pytest tests/ -v    # 56 tests
+python core/evaluate.py       # measured results, no key required
+
 streamlit run app.py
 ```
 
-The Verify tab works without an API key. Scoring needs a free Groq key from
-console.groq.com, entered in the sidebar or set as `GROQ_API_KEY` in secrets.
+A free Groq API key from console.groq.com enables scoring, the evaluation
+harness's end-to-end mode, and interview question generation. It can be entered
+in the sidebar or set as `GROQ_API_KEY` in `.streamlit/secrets.toml`.
 
-## Layout
+The Verify tab, the test suite, and offline evaluation all run without a key.
 
-```
-app.py                    Streamlit interface
-core/
-  rubric.py               criteria, scale, weighted scoring
-  rubrics.py              six templates plus editing
-  documents.py            PDF parsing with page anchors, search
-  verify.py               deterministic citation verification
-  scoring.py              the agentic scoring loop
-  llm.py                  Groq adapter
-  report.py               Excel matrix and Word memo
-  generate.py             software proposals plus ground truth
-  generate_me.py          research proposals plus ground truth
-  evaluate.py             the evaluation harness
-tests/                    56 tests
-```
+There is also `run_in_colab.ipynb` for running the whole project in Google Colab,
+including a public URL for the interface.
 
-## Notes for an interview
+## Using the interface
 
-- The model proposes, the document disposes. Any claim in the output traces to a
-  passage a reviewer can open and read.
-- The re-query step exists because absence of evidence and failure to search look
-  identical, and conflating them is the most common error in this task.
-- The audit sheet records every rejected score. In procurement, how a score was
-  reached matters as much as the score once a decision is challenged.
+**Rubric.** Select a template and edit it, or build one from scratch. Weight
+validation is live.
+
+**Verify.** Paste any text and see whether it exists in a loaded document. This
+demonstrates the verification layer directly and requires no API key.
+
+**Score.** Runs the evaluation across all loaded proposals.
+
+**Results.** Scoring matrix, per-criterion evidence with verification status,
+gaps ordered by weighted impact, and generated interview questions.
+
+**Export.** An Excel workbook containing the scoring matrix, every citation with
+its verification status, and an audit sheet recording each score that was
+rejected and re-scored. Plus a Word evaluation memo.
+
+## Development notes
+
+The evaluation harness was built after the scoring pipeline, and changed three
+things about it.
+
+**Page-boundary citations.** Verification checked each page independently, so a
+quotation beginning near the foot of one page and ending on the next matched
+neither. This rejected 5 of 60 genuine citations. Consecutive pages are now
+checked as pairs, and false rejections fell to zero.
+
+**Word-variant retrieval.** Search used raw substring matching, so a rubric hint
+of "price" did not match a proposal saying "pricing", and the same failure
+applied to migration against migrate, delivery against deliver. Light stemming
+was added, taking software retrieval recall from 97% to 100%.
+
+**Ground truth definition.** Ground truth originally recorded only addressed or
+absent, where addressed meant a section existed under that heading. Under that
+definition a proposal consisting entirely of unsupported assertions counted as
+having addressed every criterion. The three-state classification above replaced
+it. Correcting this also exposed a rubric hint consisting of the single letter
+"R", which under substring matching matched any passage containing that letter
+and had been inflating the reported retrieval score.
+
+## Limitations
+
+**Retrieval is lexical.** Stemmed keyword matching, not semantic search. A
+vendor using vocabulary entirely absent from the rubric hints may be missed on
+the first pass. The re-query step mitigates this but does not remove it.
+Embedding-based retrieval would be the more robust approach.
+
+**Model output is parsed, not constrained.** JSON is extracted from the
+response with fallback handling rather than enforced through structured output
+or function calling. This works, but native structured output would eliminate a
+category of failure rather than recovering from it.
+
+**No caching or concurrency.** Scoring is sequential, and re-running an
+evaluation re-scores everything. For ten vendors against ten criteria this is
+noticeable.
+
+**Prompt injection is not defended against.** Proposal text is untrusted input
+that reaches the model directly. A document containing instructions addressed to
+the evaluator could influence a score. The verification layer limits the damage,
+since a fabricated citation is still rejected, but the score itself could be
+manipulated. Input sanitisation and instruction-hierarchy defences would be the
+next addition.
+
+**Ground truth is synthetic.** Measured performance is against constructed
+documents whose structure is known. Real proposals are longer, less consistently
+formatted, and include tables and scanned pages that the current parser handles
+less well.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
